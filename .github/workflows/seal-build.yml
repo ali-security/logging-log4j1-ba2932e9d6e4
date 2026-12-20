@@ -1,0 +1,74 @@
+# Build and test log4j 1.2.17 on its release-era toolchain.
+# Upstream (Apache SVN, later apache/logging-log4j1) never had GitHub Actions CI;
+# this workflow runs the project's own Maven build (`mvn verify`), whose antrun
+# `runAll` execution drives the Ant regression suite in tests/build.xml.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Ant target(s) of tests/build.xml to run instead of runAll (e.g. Core, SocketServer); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/m2
+          key: m2-jdk7-${{ hashFiles('pom.xml') }}
+          restore-keys: m2-jdk7-
+
+      - name: Narrow the Ant test run to the selected targets
+        if: ${{ inputs.test-filter != '' }}
+        run: |
+          sed -i 's|<target name="runAll" depends="regression, longUnit"/>|<target name="runAll" depends="${{ inputs.test-filter }}"/>|' tests/build.xml
+          grep -n '<target name="runAll"' tests/build.xml
+
+      - name: Build and test (mvn verify on JDK 7)
+        run: |
+          set -o pipefail
+          mkdir -p "${{ runner.temp }}/m2"
+          # Run as the (non-root) runner user: ErrorHandlerTestCase relies on
+          # opening /xyz/:x.log failing, which root can do by creating /xyz.
+          # m2_repo is where tests/build.xml looks up junit/oro/mail jars.
+          docker run --rm \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp/home -e MAVEN_CONFIG=/tmp/home/.m2 \
+            -v "$PWD":/workdir -w /workdir \
+            -v "${{ runner.temp }}/m2":/m2 \
+            maven:3-jdk-7 \
+            mvn -B -Dmaven.repo.local=/m2/repository -Dm2_repo=/m2/repository -Dhttps.protocols=TLSv1.2 -Dmaven.site.skip=true clean verify 2>&1 | tee build.log
+
+      - name: Test summary
+        if: always()
+        run: |
+          echo "==== JUnit results (tests/build.xml via maven-antrun runAll) ===="
+          # printsummary and the plain formatter both print "Tests run:";
+          # count only the first one after each "Running" line.
+          awk '/\[junit\] Running /{sub(/^ */,""); print; want=1; next}
+               want && /\[junit\] Tests run: /{sub(/^ */,""); print; want=0}' build.log
+          awk '/\[junit\] Running /{want=1; next}
+               want && /\[junit\] Tests run: /{
+                 want=0
+                 for(i=1;i<=NF;i++){
+                   if($i=="run:"){gsub(",","",$(i+1)); r+=$(i+1)}
+                   if($i=="Failures:"){gsub(",","",$(i+1)); f+=$(i+1)}
+                   if($i=="Errors:"){gsub(",","",$(i+1)); e+=$(i+1)}
+                 }
+                 s++
+               }
+               END{printf "TOTAL: %d suites, tests run: %d, passed: %d, failures: %d, errors: %d, skipped: 0 (JUnit 3 has no skip)\n", s, r, r-f-e, f, e}' build.log
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
